@@ -1,0 +1,87 @@
+{
+  "searchless": {
+    "<1200": {
+      "n": 200,
+      "full_solve": 1.0,
+      "first_move": 1.0,
+      "raw_legal_rate": 1.0
+    },
+    "1200-1500": {
+      "n": 200,
+      "full_solve": 0.955,
+      "first_move": 0.955,
+      "raw_legal_rate": 1.0
+    },
+    "1500-1800": {
+      "n": 200,
+      "full_solve": 0.9,
+      "first_move": 0.92,
+      "raw_legal_rate": 1.0
+    },
+    "1800-2100": {
+      "n": 200,
+      "full_solve": 0.73,
+      "first_move": 0.82,
+      "raw_legal_rate": 1.0
+    },
+    "2100-2400": {
+      "n": 200,
+      "full_solve": 0.435,
+      "first_move": 0.68,
+      "raw_legal_rate": 1.0
+    },
+    "2400+": {
+      "n": 200,
+      "full_solve": 0.24,
+      "first_move": 0.7,
+      "raw_legal_rate": 1.0
+    },
+    "overall": {
+      "n": 1200,
+      "full_solve": 0.71,
+      "first_move": 0.8458,
+      "raw_legal_rate": 1.0
+    }
+  },
+  "mcts": {
+    "<1200": {
+      "n": 0,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    },
+    "1200-1500": {
+      "n": 0,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    },
+    "1500-1800": {
+      "n": 0,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    },
+    "1800-2100": {
+      "n": 0,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    },
+    "2100-2400": {
+      "n": 0,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    },
+    "2400+": {
+      "n": 0,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    },
+    "overall": {
+      "n": 0,
+      "sims": 100,
+      "full_solve": 0.0,
+      "first_move": 0.0
+    }
+  },
+  "checkpoint": "matched01_order_forward_latest.pt",
+  "evaluated_step": 30000,
+  "evaluated_positions_seen": 30720000
+}

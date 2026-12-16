@@ -23,7 +23,10 @@ from zephon.work import (
     StepMixturePlan,
 )
 
+from chess_transformer.order_experiment import ARMS, OrderExperiment
+
 CURRICULUM_PRESETS = (
+    *ARMS,
     "uniform",
     "depth_anneal",
     "depth_anneal_puz15",
@@ -37,18 +40,27 @@ CURRICULUM_PRESETS = (
 
 
 def discover_parquet_buckets(parquet_dir: str) -> Dict[str, Dataset]:
-    """Load each Parquet bucket subdirectory under ``parquet_dir`` as a Zephon ``Dataset``."""
+    """Load each Parquet bucket subdirectory under ``parquet_dir`` as a Zephon ``Dataset``.
+
+    When ``manifest.json`` is present, validates that Zephon's discovered row count
+    for every bucket (and overall total) matches the manifest so stale or surplus
+    Parquet shards cannot silently contaminate training.
+    """
     if not os.path.isdir(parquet_dir):
         raise FileNotFoundError(f"Parquet directory does not exist: {parquet_dir}")
 
     manifest_path = os.path.join(parquet_dir, "manifest.json")
+    manifest: Optional[Dict[str, Any]] = None
+    expected_rows: Dict[str, int] = {}
     bucket_names: List[str] = []
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
         for name, info in manifest.get("buckets", {}).items():
-            if info.get("rows", 0) > 0:
+            rows = int(info.get("rows", 0))
+            if rows > 0:
                 bucket_names.append(name)
+                expected_rows[name] = rows
     else:
         for entry in sorted(os.listdir(parquet_dir)):
             sub = os.path.join(parquet_dir, entry)
@@ -58,10 +70,33 @@ def discover_parquet_buckets(parquet_dir: str) -> Dict[str, Dataset]:
     if not bucket_names:
         raise ValueError(f"No non-empty Parquet bucket subdirectories found in {parquet_dir}")
 
-    return {
+    datasets = {
         name: Dataset.from_path(name, os.path.join(parquet_dir, name), fmt="parquet")
         for name in sorted(bucket_names)
     }
+
+    if manifest is not None:
+        mismatches: List[str] = []
+        for name, ds in datasets.items():
+            discovered = ds.total()
+            expected = expected_rows[name]
+            if discovered != expected:
+                mismatches.append(f"{name}: discovered={discovered}, manifest={expected}")
+        if mismatches:
+            raise ValueError(
+                f"Parquet bucket row count mismatch against {manifest_path} "
+                f"({'; '.join(mismatches)}). Re-run convert_to_parquet.py into a clean directory."
+            )
+        manifest_total = manifest.get("total_positions")
+        if manifest_total is not None:
+            discovered_total = sum(ds.total() for ds in datasets.values())
+            if discovered_total != int(manifest_total):
+                raise ValueError(
+                    f"Parquet total row count mismatch against {manifest_path}: "
+                    f"discovered={discovered_total}, manifest={int(manifest_total)}."
+                )
+
+    return datasets
 
 
 def _require_buckets(available: Mapping[str, Dataset], required: List[str], preset: str) -> None:
@@ -302,7 +337,15 @@ class ZephonChessLoader:
         self.datasets_by_name = discover_parquet_buckets(parquet_dir)
         datasets = list(self.datasets_by_name.values())
 
-        if plan is None:
+        self.experiment = None
+        if curriculum in ARMS:
+            if plan is not None or shuffle_within_shard:
+                raise ValueError("Matched curricula use a fixed plan and shard traversal")
+            self.experiment = OrderExperiment(
+                self.datasets_by_name, curriculum, total_steps, batch_size, chunk_size
+            )
+            plan = self.experiment.plan
+        elif plan is None:
             plan = build_curriculum_plan(curriculum, self.datasets_by_name, total_steps)
         self.plan = plan
 
@@ -326,7 +369,7 @@ class ZephonChessLoader:
                 seed=seed,
                 shuffle_shards=True,
                 shuffle_within_shard=shuffle_within_shard,
-                exhausted_policy="repeat",
+                exhausted_policy="stop" if self.experiment else "repeat",
             )
 
         self.pipeline = (
@@ -352,7 +395,9 @@ class ZephonChessLoader:
             f"ZephonChessLoader(curriculum={self.curriculum!r}, batch_size={self.batch_size}, "
             f"buckets={ {k: v.total() for k, v in self.datasets_by_name.items()} })"
         ]
-        if self.plan is not None:
+        if self.experiment:
+            lines.append(f"Matched row budgets: {self.experiment.targets[-1].tolist()}")
+        elif self.plan is not None:
             lines.append(
                 self.plan.describe(
                     global_batch_size=self.batch_size,
@@ -364,10 +409,18 @@ class ZephonChessLoader:
 
     def __iter__(self) -> Iterator[Tuple[torch.Tensor, ...]]:
         for sample_batch in self.pipeline:
+            if self.experiment:
+                self.experiment.observe(sample_batch.ids)
             yield sample_batch_to_tensors(sample_batch)
 
     def checkpoint(self) -> Dict[str, Any]:
-        return self.pipeline.checkpoint()
+        state = self.pipeline.checkpoint()
+        if self.experiment:
+            return {"pipeline": state, "order": self.experiment.checkpoint()}
+        return state
 
     def restore(self, state: Dict[str, Any]) -> None:
+        if self.experiment:
+            self.experiment.restore(state["order"])
+            state = state["pipeline"]
         self.pipeline.restore(state)

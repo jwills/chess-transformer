@@ -17,9 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pyarrow as pa
@@ -201,98 +203,149 @@ class _BucketWriter:
             self._flush_one(self._buffered)
 
 
+def _replace_directory_atomically(staging_dir: str, target_dir: str) -> None:
+    """Replace ``target_dir`` with ``staging_dir`` without leaving stale files behind."""
+    target_dir = os.path.normpath(os.path.abspath(target_dir))
+    parent_dir = os.path.dirname(target_dir)
+    backup_dir: Optional[str] = None
+    try:
+        if os.path.exists(target_dir):
+            backup_dir = tempfile.mkdtemp(
+                prefix=f".{os.path.basename(target_dir)}.old.",
+                dir=parent_dir,
+            )
+            os.rmdir(backup_dir)
+            os.rename(target_dir, backup_dir)
+        os.rename(staging_dir, target_dir)
+    except Exception:
+        if backup_dir is not None and os.path.exists(backup_dir) and not os.path.exists(target_dir):
+            os.rename(backup_dir, target_dir)
+        raise
+    else:
+        if backup_dir is not None and os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir)
+
+
 def convert_shards_to_parquet(
     data_dir: str,
     out_dir: str,
     recipe: str = "depth_source",
     shard_prefix: str = "train_",
+    shard_paths: Optional[Sequence[str]] = None,
     rows_per_shard: int = 500_000,
     row_group_size: int = 65_536,
     max_positions: Optional[int] = None,
     seed: int = 42,
     compression: str = "zstd",
 ) -> Dict:
-    """Convert .bin shards in ``data_dir`` into bucketed Parquet subdirectories in ``out_dir``."""
+    """Convert .bin shards in ``data_dir`` into bucketed Parquet subdirectories in ``out_dir``.
+
+    Writes into a fresh sibling staging directory and atomically swaps it into ``out_dir``
+    so reconversions never leave surplus Parquet shards from prior runs behind.
+    """
     if recipe not in RECIPE_BUCKETS:
         raise ValueError(f"Unknown recipe {recipe!r}. Expected one of {sorted(RECIPE_BUCKETS)}")
 
-    shards = list_shards(data_dir, prefix=shard_prefix)
+    if shard_paths is not None:
+        shards = sorted(os.path.abspath(p) for p in shard_paths)
+        missing = [p for p in shards if not os.path.exists(p)]
+        if missing:
+            raise FileNotFoundError(f"Missing shard files: {missing}")
+    else:
+        shards = list_shards(data_dir, prefix=shard_prefix)
     if not shards:
         raise FileNotFoundError(f"No shards matching '{shard_prefix}*.bin' in {data_dir}")
 
-    os.makedirs(out_dir, exist_ok=True)
-    rng = np.random.default_rng(seed)
-    writers = {
-        b: _BucketWriter(
-            name=b,
-            bucket_dir=os.path.join(out_dir, b),
-            rows_per_shard=rows_per_shard,
-            row_group_size=row_group_size,
-            rng=rng,
-            compression=compression,
-        )
-        for b in RECIPE_BUCKETS[recipe]
-    }
+    out_dir = os.path.normpath(os.path.abspath(out_dir))
+    parent_dir = os.path.dirname(out_dir) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    staging_dir = tempfile.mkdtemp(
+        prefix=f".{os.path.basename(out_dir)}.tmp.",
+        dir=parent_dir,
+    )
 
-    t0 = time.time()
-    seen = 0
-    zero_rating_puzzles = 0
+    try:
+        rng = np.random.default_rng(seed)
+        writers = {
+            b: _BucketWriter(
+                name=b,
+                bucket_dir=os.path.join(staging_dir, b),
+                rows_per_shard=rows_per_shard,
+                row_group_size=row_group_size,
+                rng=rng,
+                compression=compression,
+            )
+            for b in RECIPE_BUCKETS[recipe]
+        }
 
-    for idx, spath in enumerate(shards, start=1):
-        mm = load_shard(spath)
-        if max_positions is not None:
-            remaining = max_positions - seen
-            if remaining <= 0:
+        t0 = time.time()
+        seen = 0
+        zero_rating_puzzles = 0
+
+        for idx, spath in enumerate(shards, start=1):
+            mm = load_shard(spath)
+            if max_positions is not None:
+                remaining = max_positions - seen
+                if remaining <= 0:
+                    break
+                if len(mm) > remaining:
+                    mm = mm[:remaining]
+
+            if recipe == "elo_depth":
+                zero_rating_puzzles += int(((mm["source"] == 1) & (mm["rating"] == 0)).sum())
+
+            masks = assign_buckets(mm, recipe)
+            for bname, mask in masks.items():
+                if mask.any():
+                    writers[bname].append(mm[mask])
+
+            seen += len(mm)
+            elapsed = time.time() - t0
+            print(
+                f"[convert] ({idx}/{len(shards)}) {os.path.basename(spath)} | "
+                f"seen={seen:,} | {seen / max(elapsed, 1e-3):,.0f} pos/s",
+                flush=True,
+            )
+            if max_positions is not None and seen >= max_positions:
                 break
-            if len(mm) > remaining:
-                mm = mm[:remaining]
 
-        if recipe == "elo_depth":
-            zero_rating_puzzles += int(((mm["source"] == 1) & (mm["rating"] == 0)).sum())
+        for w in writers.values():
+            w.close()
 
-        masks = assign_buckets(mm, recipe)
-        for bname, mask in masks.items():
-            if mask.any():
-                writers[bname].append(mm[mask])
+        if recipe == "elo_depth" and zero_rating_puzzles > 0:
+            print(
+                f"[convert] WARNING: {zero_rating_puzzles:,} puzzle records had rating=0 "
+                "(likely from legacy HF .bin shards without Elo ratings) and were placed in 'puzzle_easy'. "
+                "Re-run prepare_data.py to populate puzzle Elo ratings.",
+                flush=True,
+            )
 
-        seen += len(mm)
-        elapsed = time.time() - t0
-        print(
-            f"[convert] ({idx}/{len(shards)}) {os.path.basename(spath)} | "
-            f"seen={seen:,} | {seen / max(elapsed, 1e-3):,.0f} pos/s",
-            flush=True,
-        )
-        if max_positions is not None and seen >= max_positions:
-            break
+        manifest = {
+            "recipe": recipe,
+            "source_dir": os.path.abspath(data_dir),
+            "source_shards": [os.path.basename(s) for s in shards],
+            "max_positions": max_positions,
+            "total_positions": seen,
+            "rows_per_shard": rows_per_shard,
+            "row_group_size": row_group_size,
+            "compression": compression,
+            "buckets": {
+                b: {"rows": w.total_rows, "shards": w.shard_idx}
+                for b, w in writers.items()
+                if w.total_rows > 0
+            },
+        }
+        staging_manifest = os.path.join(staging_dir, "manifest.json")
+        with open(staging_manifest, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
 
-    for w in writers.values():
-        w.close()
+        _replace_directory_atomically(staging_dir, out_dir)
+    except Exception:
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
-    if recipe == "elo_depth" and zero_rating_puzzles > 0:
-        print(
-            f"[convert] WARNING: {zero_rating_puzzles:,} puzzle records had rating=0 "
-            "(likely from legacy HF .bin shards without Elo ratings) and were placed in 'puzzle_easy'. "
-            "Re-run prepare_data.py to populate puzzle Elo ratings.",
-            flush=True,
-        )
-
-    manifest = {
-        "recipe": recipe,
-        "source_dir": os.path.abspath(data_dir),
-        "total_positions": seen,
-        "rows_per_shard": rows_per_shard,
-        "row_group_size": row_group_size,
-        "compression": compression,
-        "buckets": {
-            b: {"rows": w.total_rows, "shards": w.shard_idx}
-            for b, w in writers.items()
-            if w.total_rows > 0
-        },
-    }
     manifest_path = os.path.join(out_dir, "manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-
     elapsed = time.time() - t0
     print(f"[convert] Done in {elapsed:.1f}s -> {manifest_path}", flush=True)
     for b, info in manifest["buckets"].items():

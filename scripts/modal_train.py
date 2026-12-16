@@ -1,6 +1,9 @@
 """Run ChessTransformer + Zephon 0.3.0 curriculum sweeps in parallel on Modal.
 
 Usage:
+  # Matched 30.72M-row sweep (prepare depth_source first)
+  modal run --detach scripts/modal_train.py --action order --run-prefix matched01
+
   # 1. One-time: download 37M HF shards to a Modal Volume & convert to bucketed Parquet
   modal run scripts/modal_train.py --action prepare --recipes depth_source,phase
 
@@ -23,10 +26,11 @@ import json
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import modal
 
+ORDER_ARMS = ("order_uniform", "order_forward", "order_reverse")
 APP_NAME = "chess-transformer-zephon"
 VOLUME_NAME = "chess-transformer-data"
 VOL_MOUNT = "/vol"
@@ -52,6 +56,39 @@ image = (
     .add_local_dir("chess_transformer", remote_path=f"{REMOTE_REPO}/chess_transformer")
     .add_local_dir("scripts", remote_path=f"{REMOTE_REPO}/scripts")
 )
+
+
+def _manifest_matches_request(
+    pq_dir: str,
+    recipe: str,
+    expected_source_shards: List[str],
+    rows_per_shard: int,
+) -> Optional[Dict[str, Any]]:
+    """Return existing manifest iff it matches the requested recipe, shards, and row counts."""
+    manifest_path = os.path.join(pq_dir, "manifest.json")
+    if not os.path.exists(manifest_path):
+        return None
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if manifest.get("recipe") != recipe:
+        return None
+    if manifest.get("rows_per_shard") != rows_per_shard:
+        return None
+    if manifest.get("source_shards") != sorted(expected_source_shards):
+        return None
+
+    from chess_transformer.zephon_loader import discover_parquet_buckets
+
+    try:
+        discover_parquet_buckets(pq_dir)
+    except (FileNotFoundError, ValueError):
+        return None
+
+    return manifest
 
 
 @app.function(
@@ -87,6 +124,9 @@ def prepare_dataset(
     if max_puzzle_shards > 0:
         puzzle_shards = puzzle_shards[:max_puzzle_shards]
 
+    selected_train_shards = sorted(os.path.basename(f) for f in eval_shards + puzzle_shards)
+    selected_train_paths = [os.path.join(raw_dir, fn) for fn in selected_train_shards]
+
     needed = ["shards/val_eval.bin", "shards/puzzles_test.jsonl"] + eval_shards + puzzle_shards
     downloaded = 0
     for remote_f in needed:
@@ -105,15 +145,28 @@ def prepare_dataset(
     for recipe in recipes:
         pq_dir = os.path.join(VOL_MOUNT, "parquet", recipe)
         manifest_path = os.path.join(pq_dir, "manifest.json")
-        if os.path.exists(manifest_path) and not force_convert:
-            print(f"[prepare] Skipping {recipe} (already exists at {manifest_path})", flush=True)
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                manifests[recipe] = json.load(f)
-            continue
+        if not force_convert:
+            existing = _manifest_matches_request(
+                pq_dir=pq_dir,
+                recipe=recipe,
+                expected_source_shards=selected_train_shards,
+                rows_per_shard=rows_per_shard,
+            )
+            if existing is not None:
+                print(f"[prepare] Skipping {recipe} (manifest matches at {manifest_path})", flush=True)
+                manifests[recipe] = existing
+                continue
+            if os.path.exists(manifest_path):
+                print(
+                    f"[prepare] Reconverting {recipe} (existing manifest at {manifest_path} "
+                    f"does not match requested shards/options)",
+                    flush=True,
+                )
         manifests[recipe] = convert_shards_to_parquet(
             data_dir=raw_dir,
             out_dir=pq_dir,
             recipe=recipe,
+            shard_paths=selected_train_paths,
             rows_per_shard=rows_per_shard,
         )
         vol.commit()
@@ -151,7 +204,7 @@ def train_curriculum(
     raw_dir = os.path.join(VOL_MOUNT, "raw")
     pq_dir = os.path.join(VOL_MOUNT, "parquet", recipe)
     ckpt_dir = os.path.join(VOL_MOUNT, "runs", run_name)
-    os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(ckpt_dir, exist_ok=curriculum not in ORDER_ARMS)
 
     cmd = [
         sys.executable,
@@ -194,23 +247,39 @@ def train_curriculum(
     }
 
     puzzles_path = os.path.join(raw_dir, "puzzles_test.jsonl")
-    best_ckpt = os.path.join(ckpt_dir, f"{run_name}_best.pt")
-    if run_puzzle_eval and os.path.exists(puzzles_path) and os.path.exists(best_ckpt):
+    eval_ckpt = os.path.join(ckpt_dir, f"{run_name}_latest.pt")
+    if run_puzzle_eval and os.path.exists(puzzles_path) and os.path.exists(eval_ckpt):
+        import torch
+
         sys.path.insert(0, REMOTE_REPO)
         from chess_transformer.search import ChessEngine
         from scripts.benchmark import bench_puzzles
 
-        print(f"[{run_name}] Running held-out 6-bucket searchless puzzle eval...", flush=True)
-        engine = ChessEngine.from_checkpoint(best_ckpt, device="cuda", use_fp16=True)
+        ckpt_meta = torch.load(eval_ckpt, map_location="cpu", weights_only=False)
+        evaluated_step = ckpt_meta.get("step")
+        evaluated_positions = ckpt_meta.get("positions_seen")
+        del ckpt_meta
+
+        print(
+            f"[{run_name}] Running held-out 6-bucket searchless puzzle eval on "
+            f"{os.path.basename(eval_ckpt)} (step={evaluated_step})...",
+            flush=True,
+        )
+        engine = ChessEngine.from_checkpoint(eval_ckpt, device="cuda", use_fp16=True)
         puzzle_res = bench_puzzles(
             engine,
             puzzles_path,
             per_bucket_searchless=200,
             per_bucket_mcts=0,
         )
+        puzzle_res["checkpoint"] = os.path.basename(eval_ckpt)
+        puzzle_res["evaluated_step"] = evaluated_step
+        puzzle_res["evaluated_positions_seen"] = evaluated_positions
         puzzle_out = os.path.join(ckpt_dir, "puzzle_eval.json")
         with open(puzzle_out, "w", encoding="utf-8") as f:
             json.dump(puzzle_res, f, indent=2)
+        summary["evaluated_checkpoint"] = os.path.basename(eval_ckpt)
+        summary["evaluated_step"] = evaluated_step
         summary["puzzle_eval"] = puzzle_res
 
     vol.commit()
@@ -235,6 +304,22 @@ def _print_summary_table(results: List[Dict[str, Any]]) -> None:
             f"{v.get('top5', 0.0) * 100:6.2f}% | {v.get('wdl_acc', 0.0) * 100:6.2f}% | "
             f"{v.get('win_brier', 0.0):7.4f} | {v.get('cp_mae', 0.0):7.1f} | {puz_str}"
         )
+
+
+def verify_order_sweep(results):
+    if len(results) != 3 or {r["curriculum"] for r in results} != set(ORDER_ARMS):
+        raise ValueError("Expected exactly one run per order arm")
+    reference = None
+    for result in results:
+        final = result["final_val"]
+        audit = final.get("order_audit")
+        if (not audit or final["step"] != 30000 or final["positions_seen"] != 30_720_000
+                or sum(audit["counts"].values()) != 30_720_000):
+            raise ValueError(f"Incomplete matched run: {result['run_name']}")
+        if reference is not None and audit != reference:
+            raise ValueError("Order arms consumed different training data")
+        reference = audit
+    print("Verified identical exposure:", json.dumps(reference, sort_keys=True))
 
 
 @app.local_entrypoint()
@@ -270,8 +355,12 @@ def main(
         )
         print("Prepared manifests:", json.dumps(manifests, indent=2))
 
-    if action in ("sweep", "both"):
-        if runs.strip():
+    if action in ("sweep", "both", "order"):
+        if action == "order":
+            if (batch_size, max_steps, chunk_size) != (1024, 30000, 16384) or runs or recipe != "depth_source":
+                raise ValueError("Use depth_source, 30000 steps, batch 1024, chunk 16384 and no --runs")
+            pairs = [("depth_source", arm) for arm in ORDER_ARMS]
+        elif runs.strip():
             # Format: "recipe:curriculum,recipe:curriculum,..."
             pairs = []
             for spec in runs.split(","):
@@ -306,4 +395,6 @@ def main(
         print(f"Launching {len(args_list)} parallel Modal runs on {gpu}: {pairs}")
         runner = train_curriculum.with_options(gpu=gpu)
         results = list(runner.starmap(args_list))
+        if action == "order":
+            verify_order_sweep(results)
         _print_summary_table(results)

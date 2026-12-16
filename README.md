@@ -1,6 +1,6 @@
 # ChessTransformer (9.24M)
 
-> **Zephon Curriculum Fork:** This fork adds [Zephon 0.3.0](https://github.com/datologyai/zephon) Parquet data loading, declarative `StepMixturePlan` / `ScheduledMixtureWorkSource` curriculum schedules, and parallel Modal A100 A/B sweeps. See **[CURRICULUM.md](CURRICULUM.md)** for architecture, recipes, and benchmark results.
+> **Zephon Curriculum Fork:** This fork adds [Zephon 0.3.0](https://github.com/datologyai/zephon) Parquet data loading, declarative `StepMixturePlan` / `ScheduledMixtureWorkSource` curriculum schedules, and parallel Modal A100 A/B sweeps. See **[CURRICULUM.md](CURRICULUM.md)** and the **[Datology blog post](https://www.datologyai.com/blog/zephon-curriculum)** for architecture, recipes, and benchmark results.
 
 <p align="center">
   <a href="https://huggingface.co/azygod/chess-transformer-9m"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-yellow" alt="Hugging Face Model"></a>
@@ -170,7 +170,7 @@ python scripts/prepare_data.py --eval-positions 30000000 --max-puzzles 3000000
 
 # 2. Stage 1 training (5.5h) + Stage 2 high-depth annealing (1.5h)
 python scripts/train.py --stage-name stage1 --max-hours 5.5 --batch-size 1024 --lr 1.5e-3
-python scripts/train.py --stage-name stage2 --resume checkpoints/stage1_best.pt --shard-prefix train_eval_ --min-depth 24 --max-hours 1.5 --lr 2e-4 --min-lr 1e-5
+python scripts/train.py --stage-name stage2 --init-from checkpoints/stage1_best.pt --shard-prefix train_eval_ --min-depth 24 --max-hours 1.5 --lr 2e-4 --min-lr 1e-5
 
 # 3. Full benchmark suite (validation, puzzles, Stockfish 19 Elo, latency)
 python scripts/benchmark.py --checkpoint checkpoints/stage2_latest.pt
