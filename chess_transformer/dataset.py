@@ -21,7 +21,8 @@ RECORD_DTYPE = np.dtype([
     ("wdl_w", np.uint8),          #  1 byte: win prob * 255
     ("wdl_d", np.uint8),          #  1 byte: draw prob * 255
     ("cp", np.int16),             #  2 bytes: clamped cp [-10000, 10000]
-    ("pad", np.uint8, (4,)),      #  4 bytes: padding -> 80 bytes total
+    ("rating", np.uint16),        #  2 bytes: Lichess puzzle Elo rating (0 for evals / legacy shards)
+    ("pad", np.uint8, (2,)),      #  2 bytes: padding -> 80 bytes total
 ])
 assert RECORD_DTYPE.itemsize == 80
 

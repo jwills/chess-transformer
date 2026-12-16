@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+from contextlib import nullcontext
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -81,6 +82,22 @@ def compute_loss(
     return total, policy_loss.detach(), wdl_loss.detach(), cp_loss.detach()
 
 
+def _amp_context(device: str):
+    if device == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.float16)
+    return nullcontext()
+
+
+def _resolve_device(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 @torch.no_grad()
 def evaluate_validation(
     model: nn.Module, val_ds: ValidationShardDataset, batch_size: int = 1024, device: str = "cuda"
@@ -108,7 +125,7 @@ def evaluate_validation(
         wdl_t = wdl_t.to(device, non_blocking=True)
         cp_t = cp_t.to(device, non_blocking=True)
 
-        with torch.amp.autocast("cuda", dtype=torch.float16):
+        with _amp_context(device):
             p_logits, w_logits, cp_pred = model(board, meta)
 
         bs = board.size(0)
@@ -159,30 +176,46 @@ def save_checkpoint(
     step: int,
     positions_seen: int,
     metrics: Dict,
+    loader_state: Optional[Dict] = None,
 ) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
-    torch.save(
-        {
-            "config": model.config.to_dict(),
-            "model": model.state_dict(),
-            "ema": ema.shadow.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "step": step,
-            "positions_seen": positions_seen,
-            "metrics": metrics,
-        },
-        tmp,
-    )
+    payload = {
+        "config": model.config.to_dict(),
+        "model": model.state_dict(),
+        "ema": ema.shadow.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "step": step,
+        "positions_seen": positions_seen,
+        "metrics": metrics,
+    }
+    if loader_state is not None:
+        payload["loader_state"] = loader_state
+    torch.save(payload, tmp)
     os.replace(tmp, path)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", type=str, default="/home/ubuntu/repos/chess-transformer/data")
-    parser.add_argument("--ckpt-dir", type=str, default="/home/ubuntu/repos/chess-transformer/checkpoints")
+    parser.add_argument("--data-dir", type=str, default="data")
+    parser.add_argument("--ckpt-dir", type=str, default="checkpoints")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--stage-name", type=str, default="stage1")
+    parser.add_argument("--loader", type=str, default="memmap", choices=["memmap", "zephon"])
+    parser.add_argument(
+        "--parquet-dir",
+        type=str,
+        default=None,
+        help="Bucketed Parquet directory for --loader zephon (defaults to <data-dir>/parquet).",
+    )
+    parser.add_argument(
+        "--curriculum",
+        type=str,
+        default="depth_anneal",
+        help="Zephon curriculum preset (uniform, depth_anneal, depth_anneal_puz15, depth_2stage, depth_2stage_puz15, tactics_ramp, phase_easy_to_hard, clarity_easy_to_hard, elo_ladder).",
+    )
+    parser.add_argument("--chunk-size", type=int, default=16384, help="Zephon work-source chunk size.")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--min-lr", type=float, default=1.5e-4)
@@ -203,16 +236,14 @@ def main():
     os.makedirs(args.ckpt_dir, exist_ok=True)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    torch.backends.cudnn.benchmark = True
+    device = _resolve_device(args.device)
+    if device == "cuda":
+        torch.backends.cudnn.benchmark = True
     torch.set_float32_matmul_precision("high")
+    print(f"[{args.stage_name}] Using device={device}, loader={args.loader}", flush=True)
 
-    device = "cuda"
-    shards = list_shards(args.data_dir, prefix=args.shard_prefix)
     val_path = os.path.join(args.data_dir, "val_eval.bin")
-    assert len(shards) > 0, f"No training shards in {args.data_dir}"
     assert os.path.exists(val_path), f"Missing {val_path}"
-
-    print(f"[{args.stage_name}] Found {len(shards)} train shards, val={val_path}", flush=True)
     val_ds = ValidationShardDataset(val_path, max_samples=30000)
     print(f"[{args.stage_name}] Loaded {len(val_ds):,} held-out validation positions", flush=True)
 
@@ -247,26 +278,48 @@ def main():
         ],
         lr=args.lr,
         betas=(0.9, 0.95),
-        fused=True,
+        fused=(device == "cuda"),
     )
-    scaler = torch.amp.GradScaler("cuda")
+    use_scaler = device == "cuda"
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
 
-    train_model = model if args.no_compile else torch.compile(model, fullgraph=True)
+    use_compile = (not args.no_compile) and (device == "cuda")
+    train_model = torch.compile(model, fullgraph=True) if use_compile else model
 
-    stream = ShardBatchStream(
-        shard_paths=shards,
-        batch_size=args.batch_size,
-        seed=args.seed,
-        min_depth=args.min_depth,
-        infinite=True,
-    )
-    loader = DataLoader(
-        stream,
-        batch_size=None,
-        num_workers=args.workers,
-        pin_memory=True,
-        prefetch_factor=4,
-    )
+    zephon_loader = None
+    if args.loader == "zephon":
+        from chess_transformer.zephon_loader import ZephonChessLoader
+
+        parquet_dir = args.parquet_dir or os.path.join(args.data_dir, "parquet")
+        zephon_loader = ZephonChessLoader(
+            parquet_dir=parquet_dir,
+            batch_size=args.batch_size,
+            total_steps=args.max_steps,
+            curriculum=args.curriculum,
+            seed=args.seed,
+            chunk_size=args.chunk_size,
+            workers=args.workers,
+        )
+        print(f"[{args.stage_name}] {zephon_loader.describe()}", flush=True)
+        loader = zephon_loader
+    else:
+        shards = list_shards(args.data_dir, prefix=args.shard_prefix)
+        assert len(shards) > 0, f"No training shards in {args.data_dir}"
+        print(f"[{args.stage_name}] Found {len(shards)} train shards, val={val_path}", flush=True)
+        stream = ShardBatchStream(
+            shard_paths=shards,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            min_depth=args.min_depth,
+            infinite=True,
+        )
+        loader = DataLoader(
+            stream,
+            batch_size=None,
+            num_workers=args.workers,
+            pin_memory=(device == "cuda"),
+            prefetch_factor=4 if args.workers > 0 else None,
+        )
 
     def get_lr(step: int) -> float:
         if step < args.warmup_steps:
@@ -302,17 +355,22 @@ def main():
         cp_t = cp_t.to(device, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.float16):
+        with _amp_context(device):
             p_logits, w_logits, cp_pred = train_model(board, meta)
             loss, p_l, w_l, c_l = compute_loss(
                 p_logits, w_logits, cp_pred, move1, move2, move2_w, wdl_t, cp_t
             )
 
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        scaler.step(optimizer)
-        scaler.update()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
 
         ema.update(model, step)
 
@@ -357,12 +415,17 @@ def main():
                 flush=True,
             )
 
+            loader_state = zephon_loader.checkpoint() if zephon_loader is not None else None
             latest_path = os.path.join(args.ckpt_dir, f"{args.stage_name}_latest.pt")
-            save_checkpoint(latest_path, model, ema, optimizer, step, step * args.batch_size, val_metrics)
+            save_checkpoint(
+                latest_path, model, ema, optimizer, step, step * args.batch_size, val_metrics, loader_state=loader_state
+            )
             if val_metrics["top1"] >= best_top1:
                 best_top1 = val_metrics["top1"]
                 best_path = os.path.join(args.ckpt_dir, f"{args.stage_name}_best.pt")
-                save_checkpoint(best_path, model, ema, optimizer, step, step * args.batch_size, val_metrics)
+                save_checkpoint(
+                    best_path, model, ema, optimizer, step, step * args.batch_size, val_metrics, loader_state=loader_state
+                )
                 print(f"  >>> Saved new best checkpoint ({best_top1*100:.2f}% Top-1) -> {best_path}", flush=True)
 
             train_model.train()

@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 data/
 checkpoints/
+modal_runs/
 hf_export/
 *.pt
 *.pth

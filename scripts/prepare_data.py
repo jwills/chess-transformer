@@ -129,6 +129,7 @@ def _parse_eval_chunk(lines: List[str]) -> Tuple[np.ndarray, np.ndarray]:
             rec["wdl_w"] = int(round(w * 255.0))
             rec["wdl_d"] = int(round(d_prob * 255.0))
             rec["cp"] = cp_clamped
+            rec["rating"] = 0
             rec["pad"] = 0
         except Exception:
             continue
@@ -246,6 +247,7 @@ def build_puzzles(out_dir: str, max_puzzles: int, shard_size: int) -> Tuple[int,
                         rec["wdl_w"] = wdl_w
                         rec["wdl_d"] = wdl_d
                         rec["cp"] = cp_val
+                        rec["rating"] = min(65535, max(0, rating))
                         rec["pad"] = 0
                         shard_cnt += 1
                         total_train_pos += 1
@@ -363,6 +365,18 @@ def main():
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--skip-puzzles", action="store_true")
     parser.add_argument("--skip-evals", action="store_true")
+    parser.add_argument(
+        "--parquet-dir",
+        type=str,
+        default=None,
+        help="Optional output directory to also write Zephon-ready bucketed Parquet shards.",
+    )
+    parser.add_argument(
+        "--parquet-recipe",
+        type=str,
+        default="elo_depth",
+        help="Bucketing recipe when --parquet-dir is set (default: elo_depth).",
+    )
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -382,6 +396,16 @@ def main():
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
     print(f"[done] Summary saved to {meta_path}: {meta}", flush=True)
+
+    if args.parquet_dir:
+        from scripts.convert_to_parquet import convert_shards_to_parquet
+
+        print(f"[parquet] Exporting bucketed Parquet ({args.parquet_recipe}) -> {args.parquet_dir}", flush=True)
+        convert_shards_to_parquet(
+            data_dir=args.out_dir,
+            out_dir=args.parquet_dir,
+            recipe=args.parquet_recipe,
+        )
 
 
 if __name__ == "__main__":

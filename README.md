@@ -1,5 +1,7 @@
 # ChessTransformer (9.24M)
 
+> **Zephon Curriculum Fork:** This fork adds [Zephon 0.3.0](https://github.com/datologyai/zephon) Parquet data loading, declarative `StepMixturePlan` / `ScheduledMixtureWorkSource` curriculum schedules, and parallel Modal A100 A/B sweeps. See **[CURRICULUM.md](CURRICULUM.md)** for architecture, recipes, and benchmark results.
+
 <p align="center">
   <a href="https://huggingface.co/azygod/chess-transformer-9m"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-yellow" alt="Hugging Face Model"></a>
   <a href="https://huggingface.co/datasets/azygod/chess-transformer-37m"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Dataset%20(37M)-blue" alt="Hugging Face Dataset"></a>
